@@ -24,7 +24,11 @@ export default function Dashboard({
   return (
     <div className="flex flex-col items-center justify-center p-6 md:p-10">
       <div className="w-full max-w-6xl grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-6">
-        {loaderData.sort((a: any, b: any) => a.deviceId.localeCompare(b.deviceId)).map((device: any) => (
+        {loaderData.sort((a: any, b: any) => {
+          const aNum = parseInt(a.deviceId.replace(/\D/g, '')) || 0;
+          const bNum = parseInt(b.deviceId.replace(/\D/g, '')) || 0;
+          return aNum - bNum;
+        }).map((device: any) => (
           <DeviceCard device={device} key={device._id} />
         ))}
       </div>

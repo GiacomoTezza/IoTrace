@@ -272,6 +272,6 @@ generate_cert_for_service "frontend" "frontend"
 generate_cert_for_service "mongodb" "mongo"
 generate_cert_for_service "mongo-healthcheck" "mongo.healthcheck"
 
-generate_cert_for_deamon 5
+generate_cert_for_deamon 15
 
 echo "🎉 All certificates generated in $cert_dir/"

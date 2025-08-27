@@ -1,5 +1,5 @@
 import time
-from random import randint
+from random import randint, choice
 from tracelet.sbom.generator import get_sbom
 from tracelet.crypto.signer import sign_sbom
 from tracelet.mqtt.client import publish_signed_sbom
@@ -14,6 +14,9 @@ def routine(filename):
         time.sleep(interval)
 
 def run():
+    softwares = ["juiceshop", "laravel"]
     versions = ["bom.1.2.json", "bom.1.3.json", "bom.1.4.json"]
+
+    chosen_software = choice(softwares)
     for version in versions:
-        routine(version)
+        routine(f"{chosen_software}/{version}")

@@ -159,7 +159,8 @@ async function getCurrent(deviceId) {
 async function getById(sbomId) {
     const sbom = await SbomMessage.findById(sbomId).lean();
     if (!sbom) throw new NotFoundException(`SBOM ${sbomId} not found`);
-    return sbom;
+    const history = await SbomMessage.find({ deviceId: sbom.deviceId }).sort({ receivedAt: -1 }).select('_id receivedAt verified').lean();
+    return { sbom, history };
 }
 
 /**

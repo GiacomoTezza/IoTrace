@@ -23,10 +23,11 @@ import {
 } from "~/components/ui/hover-card"
 import { Badge } from "~/components/ui/badge";
 import { useEffect, useState, useMemo } from "react";
-import { useFetcher } from "react-router";
+import { Link, useFetcher } from "react-router";
 import { ShieldAlert, ShieldCheck } from "lucide-react";
 import { JSONTree } from 'react-json-tree';
 import { Separator } from "~/components/ui/separator";
+import { Button } from "~/components/ui/button";
 
 export function meta({ }: Route.MetaArgs) {
   return [
@@ -242,7 +243,7 @@ export default function Device({
   useEffect(() => {
     if (fetcher.data) {
       const d = fetcher.data;
-      setCurrentSbom(d);
+      setCurrentSbom(d.sbom);
       setLoading(false);
       setError(null);
     } else if (fetcher.state === "loading") {
@@ -412,8 +413,19 @@ export default function Device({
       <Card className="w-full max-w-6xl mt-5">
         <CardHeader>
           <CardTitle className="text-xl font-semibold">
-            {historyPage === 0 ? "Current" : "Historical"} SBOM Details
-            {loading ? <span className="ml-3 text-sm text-muted-foreground">Loading…</span> : null}
+            <div className="flex justify-between items-center">
+              <div>
+                {historyPage === 0 ? "Current" : "Historical"} SBOM Details
+                {loading ? <span className="ml-3 text-sm text-muted-foreground">Loading…</span> : null}
+              </div>
+              <Link to={`/compare/${currentSbom._id}`}>
+                <Button
+                  variant={"secondary"}
+                >
+                  Compare with Previous versions
+                </Button>
+              </Link>
+            </div>
           </CardTitle>
         </CardHeader>
 
@@ -656,7 +668,7 @@ function VulnerabilitySection({ vuln }: { vuln?: any }) {
                                 ) : <div className="text-xs text-muted-foreground">No references</div>}
 
                                 {Array.isArray(v.fixedIn) && v.fixedIn.length > 0 ? (
-                                  <div className="mt-2 text-xs"><strong>Fixed in:</strong> {v.fixedIn.join(", ")}</div>
+                                  <div className="mt-2 text-xs"><strong>Fixed in:</strong> {v.fixedIn.length <= 5 ? v.fixedIn.join(", ") : `${v.fixedIn.slice(0, 2).join(", ")}, …, ${v.fixedIn.slice(-2).join(", ")}`}</div>
                                 ) : null}
 
                                 <div className="mt-2">
@@ -698,4 +710,3 @@ function VulnerabilitySection({ vuln }: { vuln?: any }) {
     </div>
   );
 }
-

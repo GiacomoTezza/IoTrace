@@ -192,6 +192,234 @@ services:
     networks:
       - sbom-net
 
+  tracelet4:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-4
+    hostname: sbom-tracelet-4
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-4
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-4:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet5:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-5
+    hostname: sbom-tracelet-5
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-5
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-5:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet6:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-6
+    hostname: sbom-tracelet-6
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-6
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-6:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet7:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-7
+    hostname: sbom-tracelet-7
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-7
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-7:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet8:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-8
+    hostname: sbom-tracelet-8
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-8
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-8:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet9:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-9
+    hostname: sbom-tracelet-9
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-9
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-9:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet10:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-10
+    hostname: sbom-tracelet-10
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-10
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-10:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet11:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-11
+    hostname: sbom-tracelet-11
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-11
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-11:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet12:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-12
+    hostname: sbom-tracelet-12
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-12
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-12:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet13:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-13
+    hostname: sbom-tracelet-13
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-13
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-13:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet14:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-14
+    hostname: sbom-tracelet-14
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-14
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-14:/app/certs:ro
+    networks:
+      - sbom-net
+
+  tracelet15:
+    build:
+      context: ./deamon
+      dockerfile: Dockerfile
+    container_name: sbom-tracelet-15
+    hostname: sbom-tracelet-15
+    entrypoint: ["/bin/sh", "-c", "./run.sh test-mode"]
+    environment:
+      DEVICE_ID: sbom-tracelet-15
+    depends_on:
+      aggregator:
+        condition: service_healthy
+      emqx:
+        condition: service_healthy
+    volumes:
+      - ./deamon/certs/sbom-tracelet-15:/app/certs:ro
+    networks:
+      - sbom-net
+
 # -----------------------------------------------------------------------------
 # Volumes & Secrets
 # -----------------------------------------------------------------------------
