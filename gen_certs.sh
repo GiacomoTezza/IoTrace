@@ -2,6 +2,13 @@
 
 set -euo pipefail
 
+# Get the parameter: number of tracelets
+if [ $# -ne 1 ]; then
+    echo "Usage: $0 <number_of_tracelets>"
+    exit 1
+fi
+NUM_TRACELETS=$1
+
 # Directory structure
 cert_dir="./certs"
 ca_dir="$cert_dir/ca"
@@ -272,6 +279,6 @@ generate_cert_for_service "frontend" "frontend"
 generate_cert_for_service "mongodb" "mongo"
 generate_cert_for_service "mongo-healthcheck" "mongo.healthcheck"
 
-generate_cert_for_deamon 15
+generate_cert_for_deamon "$NUM_TRACELETS"
 
 echo "🎉 All certificates generated in $cert_dir/"
