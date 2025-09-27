@@ -202,9 +202,27 @@ def publisher_worker(device_id, cert_parent_dir, mqtt_host, mqtt_port, rate_s, r
             client.tls_insecure_set(False)  # Verify server cert
         except Exception as e:
             print(f"[{device_id}] TLS setup failed: {e}")
+            results_q.put({
+                "device": device_id,
+                "sbom_id": None,
+                "mid": None,
+                "t_sent": time.time(),
+                "t_ack": None,
+                "success": False,
+                "err": f"TLS setup failed: {e}"
+            })
             return
     else:
         print(f"[{device_id}] No certificates found")
+        results_q.put({
+            "device": device_id,
+            "sbom_id": None,
+            "mid": None,
+            "t_sent": time.time(),
+            "t_ack": None,
+            "success": False,
+            "err": "No certificates found"
+        })
         return
     
     publish_times = {}
@@ -330,21 +348,24 @@ def writer_thread(pub_q, mongo_q, docker_stats_q, out_prefix):
     pub_file = f"{out_prefix}_publish_results_{ts}.csv"
     mongo_file = f"{out_prefix}_mongo_results_{ts}.csv"
     stats_file = f"{out_prefix}_docker_stats_{ts}.csv"
-    
+
+    # Ensure directory exists
+    os.makedirs(os.path.dirname(pub_file), exist_ok=True)
+
     pub_f = open(pub_file, "w", newline="")
     pub_writer = csv.DictWriter(pub_f, fieldnames=[
         "device", "sbom_id", "mid", "t_sent", "t_ack", "success", "err"
     ])
     pub_writer.writeheader()
-    
+
     mongo_f = open(mongo_file, "w", newline="")
     mongo_writer = csv.DictWriter(mongo_f, fieldnames=["sbom_id", "ts_written", "coll"])
     mongo_writer.writeheader()
-    
+
     stats_f = open(stats_file, "w", newline="")
     stats_writer = csv.DictWriter(stats_f, fieldnames=["ts", "service", "cpu", "mem", "err"])
     stats_writer.writeheader()
-    
+
     try:
         while not stop_event.is_set() or not pub_q.empty() or not mongo_q.empty() or not docker_stats_q.empty():
             try:
@@ -372,67 +393,90 @@ def writer_thread(pub_q, mongo_q, docker_stats_q, out_prefix):
         stats_f.close()
     print(f"[writer] CSVs written: {pub_file}, {mongo_file}, {stats_file}")
 
-def run_baseline_test(args):
+def run_baseline_test(args, artifact_dir):
     """Run baseline functional test: N=10 devices, small payload, 1 publish per 60s."""
     print("=== Running Baseline Functional Test ===")
     print("N=10 devices, ~10KB payload, 1 publish per 60s")
-    
+
     # Setup
     publish_q = Queue()
     mongo_q = Queue()
     docker_stats_q = Queue()
-    
+
     # Start monitoring threads
     stats_thread = threading.Thread(
-        target=sample_docker_stats, 
-        args=(DOCKER_SERVICES_TO_SAMPLE, docker_stats_q, 2), 
+        target=sample_docker_stats,
+        args=(DOCKER_SERVICES_TO_SAMPLE, docker_stats_q, 2),
         daemon=True
     )
     stats_thread.start()
-    
+
     mongo_thread = threading.Thread(
         target=poll_mongo_for_sboms,
-        args=(f"mongodb://user:{args.mongo_pass}@localhost:27017/?tls=true", 
+        args=(f"mongodb://user:{args.mongo_pass}@localhost:27017/?tls=true",
               MONGO_DB, Queue(), mongo_q, 0.5, 120),
         daemon=True
     )
     mongo_thread.start()
-    
+
     writer_thread_handle = threading.Thread(
         target=writer_thread,
-        args=(publish_q, mongo_q, docker_stats_q, "baseline"),
+        args=(publish_q, mongo_q, docker_stats_q, f"{artifact_dir}/baseline"),
         daemon=True
     )
     writer_thread_handle.start()
-    
+
     # Start publishers
     publisher_threads = []
     watch_q = Queue()
-    
+
     for i in range(10):
         dev = f"sbom-tracelet-{i+1}"
         t = threading.Thread(
             target=publisher_worker,
-            args=(dev, args.cert_parent, MQTT_BROKER_HOST, MQTT_BROKER_PORT, 
+            args=(dev, args.cert_parent, MQTT_BROKER_HOST, MQTT_BROKER_PORT,
                   60.0, 1, publish_q, watch_q, 10)
         )
         t.start()
         publisher_threads.append(t)
         time.sleep(0.1)  # Stagger starts
-    
+
     # Wait for completion
     for t in publisher_threads:
         t.join()
-    
+
     time.sleep(10)  # Wait for final processing
     stop_event.set()
     writer_thread_handle.join(timeout=5)
-    
+
     print("Baseline test completed")
 
-def run_connection_ramp_test(args):
+def get_system_limits():
+    """Get system resource limits that might affect scalability."""
+    limits = {}
+    try:
+        # Get file descriptor limits
+        result = run_cmd("ulimit -n", check=False)
+        limits["ulimit_n"] = int(result.stdout.strip()) if result.returncode == 0 else None
+    except:
+        limits["ulimit_n"] = None
+
+    try:
+        # Get max processes
+        result = run_cmd("ulimit -u", check=False)
+        limits["ulimit_u"] = int(result.stdout.strip()) if result.returncode == 0 else None
+    except:
+        limits["ulimit_u"] = None
+
+    return limits
+
+def run_connection_ramp_test(args, artifact_dir, run_ts):
     """Run connection ramp test: gradually increase connections to find limits."""
     print("=== Running Connection Ramp Test ===")
+
+    # Get system limits for context
+    system_limits = get_system_limits()
+    print(f"System limits: {system_limits}")
 
     # Determine max devices based on available certificates
     if os.path.exists(args.cert_parent):
@@ -442,20 +486,17 @@ def run_connection_ramp_test(args):
     ramp_stages = [100, 200, 300, 400, 500, 750, min(1000, max_available)]
     ramp_stages = [s for s in ramp_stages if s <= max_available]  # Filter out stages beyond available certs
     results = []
-    
+
     for n_devices in ramp_stages:
         print(f"Testing with {n_devices} devices...")
-        
+
         publish_q = Queue()
         watch_q = Queue()
-        
+
         # Start publishers
         publisher_threads = []
         start_time = time.time()
-        
-        connected_count = 0
-        failed_count = 0
-        
+
         for i in range(n_devices):
             dev = f"sbom-tracelet-{i+1}"
             t = threading.Thread(
@@ -465,51 +506,71 @@ def run_connection_ramp_test(args):
             )
             t.start()
             publisher_threads.append(t)
-            
+
             # Small stagger to avoid thundering herd
             time.sleep(0.01)
-        
+
         # Wait a bit for connections to establish
         time.sleep(10)
-        
-        # Check connection success (simplified - in real implementation would need more sophisticated tracking)
+
+        # Check connection success and collect error statistics
         successful_publishes = 0
+        failed_publishes = 0
+        tls_setup_failures = 0
+        connect_errors = 0
+
         while not publish_q.empty():
             try:
                 result = publish_q.get_nowait()
                 if result.get("success"):
                     successful_publishes += 1
+                else:
+                    failed_publishes += 1
+                    err = result.get("err", "")
+                    if "TLS setup failed" in str(err):
+                        tls_setup_failures += 1
+                    elif "Connect error" in str(err):
+                        connect_errors += 1
             except Empty:
                 break
-        
+
         results.append({
             "n_devices": n_devices,
             "successful_publishes": successful_publishes,
-            "duration": time.time() - start_time
+            "failed_publishes": failed_publishes,
+            "tls_setup_failures": tls_setup_failures,
+            "connect_errors": connect_errors,
+            "duration": time.time() - start_time,
+            **system_limits  # Include system limits in each row
         })
-        
-        print(f"  {n_devices} devices: {successful_publishes} successful publishes")
-        
+
+        print(f"  {n_devices} devices: {successful_publishes} successful, {failed_publishes} failed publishes")
+        if failed_publishes > 0:
+            print(f"    Errors: {tls_setup_failures} TLS setup failures, {connect_errors} connect errors")
+
         # Cleanup
         for t in publisher_threads:
             t.join(timeout=1)
-        
+
         # Check if we're hitting limits
         if successful_publishes < n_devices * 0.8:  # Less than 80% success rate
             print(f"Detected failure threshold at {n_devices} devices")
             break
-        
+
         time.sleep(5)  # Cool down between stages
-    
+
     # Save ramp results
-    with open(f"ramp_results_{int(time.time())}.csv", "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["n_devices", "successful_publishes", "duration"])
+    fieldnames = ["n_devices", "successful_publishes", "failed_publishes", "tls_setup_failures", "connect_errors", "duration"] + list(system_limits.keys())
+    ramp_file = os.path.join(artifact_dir, f"ramp_results_{run_ts}.csv")
+    os.makedirs(os.path.dirname(ramp_file), exist_ok=True)
+    with open(ramp_file, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(results)
-    
+
     print("Connection ramp test completed")
 
-def run_sustained_burst_test(args):
+def run_sustained_burst_test(args, artifact_dir, run_ts):
     """Run sustained ingestion + burst test."""
     print("=== Running Sustained + Burst Test ===")
 
@@ -522,35 +583,35 @@ def run_sustained_burst_test(args):
     burst_devices = min(500, max_available)
 
     print(f"Phase 1: Sustained load ({sustained_devices} devices, 1/60s for 10 min)")
-    
+
     publish_q = Queue()
     mongo_q = Queue()
     docker_stats_q = Queue()
     watch_q = Queue()
-    
+
     # Start monitoring
     stats_thread = threading.Thread(
-        target=sample_docker_stats, 
-        args=(DOCKER_SERVICES_TO_SAMPLE, docker_stats_q, 5), 
+        target=sample_docker_stats,
+        args=(DOCKER_SERVICES_TO_SAMPLE, docker_stats_q, 5),
         daemon=True
     )
     stats_thread.start()
-    
+
     mongo_thread = threading.Thread(
         target=poll_mongo_for_sboms,
-        args=(f"mongodb://user:{args.mongo_pass}@localhost:27017/?tls=true", 
+        args=(f"mongodb://user:{args.mongo_pass}@localhost:27017/?tls=true",
               MONGO_DB, watch_q, mongo_q, 0.5, 120),
         daemon=True
     )
     mongo_thread.start()
-    
+
     writer_thread_handle = threading.Thread(
         target=writer_thread,
-        args=(publish_q, mongo_q, docker_stats_q, "sustained"),
+        args=(publish_q, mongo_q, docker_stats_q, f"{artifact_dir}/sustained"),
         daemon=True
     )
     writer_thread_handle.start()
-    
+
     # Start sustained publishers
     publisher_threads = []
     for i in range(sustained_devices):
@@ -584,101 +645,324 @@ def run_sustained_burst_test(args):
         )
         t.start()
         burst_threads.append(t)
-    
+
     # Wait for burst completion
     for t in burst_threads:
         t.join()
-    
+
     burst_duration = time.time() - burst_start
     print(".2f")
-    
+
     # Cleanup
     for t in publisher_threads:
         t.join(timeout=1)
-    
+
     time.sleep(10)
     stop_event.set()
     writer_thread_handle.join(timeout=5)
-    
+
     print("Sustained + burst test completed")
 
-def generate_charts(csv_prefix):
-    """Generate charts from test results."""
+def generate_artifacts(csv_prefix, artifact_dir, test_type):
+    """Generate charts and metrics from test results."""
     try:
-        # Load publish results
-        pub_file = None
-        for f in os.listdir("."):
-            if f.startswith(f"{csv_prefix}_publish_results_") and f.endswith(".csv"):
-                pub_file = f
-                break
-        
-        if not pub_file:
-            print("No publish results CSV found for charting")
-            return
-        
-        # Load data
-        publish_data = []
-        with open(pub_file, 'r') as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                publish_data.append(row)
-        
-        if not publish_data:
-            print("No data in publish results CSV")
-            return
-        
-        # Convert to DataFrame-like structure
-        devices = [d["device"] for d in publish_data]
-        latencies = []
-        for d in publish_data:
-            if d.get("t_ack") and d.get("t_sent"):
-                lat = float(d["t_ack"]) - float(d["t_sent"])
-                latencies.append(lat)
-        
-        if latencies:
-            # Create latency distribution plot
-            plt.figure(figsize=(12, 8))
-            
-            plt.subplot(2, 2, 1)
-            plt.hist(latencies, bins=50, alpha=0.7, edgecolor='black')
-            plt.xlabel('Publish Latency (seconds)')
-            plt.ylabel('Frequency')
-            plt.title('Publish Latency Distribution')
-            
-            plt.subplot(2, 2, 2)
-            plt.boxplot(latencies)
-            plt.ylabel('Latency (seconds)')
-            plt.title('Latency Box Plot')
-            
-            plt.subplot(2, 2, 3)
-            success_rate = sum(1 for d in publish_data if d.get("success") == "True") / len(publish_data)
-            plt.bar(['Success', 'Failure'], [success_rate, 1-success_rate])
-            plt.ylabel('Rate')
-            plt.title(f'Publish Success Rate: {success_rate:.2%}')
-            
-            plt.subplot(2, 2, 4)
-            plt.scatter(range(len(latencies)), sorted(latencies))
-            plt.xlabel('Sample')
-            plt.ylabel('Latency (seconds)')
-            plt.title('Latency CDF')
-            
-            plt.tight_layout()
-            chart_file = f"{csv_prefix}_charts_{int(time.time())}.png"
-            plt.savefig(chart_file, dpi=150, bbox_inches='tight')
-            print(f"Charts saved to {chart_file}")
-            
-            # Print summary statistics
-            print("\n=== Test Summary ===")
-            print(f"Total publishes: {len(publish_data)}")
-            print(f"Success rate: {success_rate:.2%}")
+        metrics = {}
+
+        if test_type in ["baseline", "sustained_burst"]:
+            # Load publish results
+            pub_file = None
+            for f in os.listdir(artifact_dir):
+                if f.startswith(f"{csv_prefix}_publish_results_") and f.endswith(".csv"):
+                    pub_file = os.path.join(artifact_dir, f)
+                    break
+
+            if not pub_file:
+                print("No publish results CSV found")
+                return
+
+            # Load mongo results for persistence latency
+            mongo_file = None
+            for f in os.listdir(artifact_dir):
+                if f.startswith(f"{csv_prefix}_mongo_results_") and f.endswith(".csv"):
+                    mongo_file = os.path.join(artifact_dir, f)
+                    break
+
+            # Load docker stats for resource usage
+            stats_file = None
+            for f in os.listdir(artifact_dir):
+                if f.startswith(f"{csv_prefix}_docker_stats_") and f.endswith(".csv"):
+                    stats_file = os.path.join(artifact_dir, f)
+                    break
+
+            # Load data
+            publish_data = []
+            with open(pub_file, 'r') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    publish_data.append(row)
+
+            mongo_data = []
+            if mongo_file:
+                with open(mongo_file, 'r') as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        mongo_data.append(row)
+
+            stats_data = []
+            if stats_file:
+                with open(stats_file, 'r') as f:
+                    reader = csv.DictReader(f)
+                    for row in reader:
+                        stats_data.append(row)
+
+            if not publish_data:
+                print("No data in publish results CSV")
+                return
+
+            # Compute latencies and success
+            latencies = []
+            successful_publishes = 0
+            total_publishes = len(publish_data)
+
+            for d in publish_data:
+                if d.get("success") == "True":
+                    successful_publishes += 1
+                    if d.get("t_ack") and d.get("t_sent"):
+                        lat = float(d["t_ack"]) - float(d["t_sent"])
+                        latencies.append(lat)
+
+            success_rate = successful_publishes / total_publishes if total_publishes > 0 else 0
+
+            # Persistence latencies
+            persistence_latencies = []
+            if mongo_data:
+                mongo_dict = {d["sbom_id"]: d for d in mongo_data}
+                for d in publish_data:
+                    if d.get("success") == "True" and d.get("sbom_id") in mongo_dict:
+                        pub_time = float(d["t_sent"])
+                        write_time = float(mongo_dict[d["sbom_id"]]["ts_written"]) / 1000  # Convert to seconds
+                        persistence_latencies.append(write_time - pub_time)
+
+            # Resource peaks
+            cpu_peaks = {}
+            mem_peaks = {}
+            if stats_data:
+                for d in stats_data:
+                    service = d.get("service", "")
+                    if service:
+                        cpu = d.get("cpu", "").strip("%")
+                        mem = d.get("mem", "")
+                        try:
+                            cpu_val = float(cpu) if cpu else 0
+                            cpu_peaks[service] = max(cpu_peaks.get(service, 0), cpu_val)
+                        except:
+                            pass
+                        # Mem is string like "10MiB/1GiB", extract percentage if possible
+                        if "/" in mem:
+                            try:
+                                used, total = mem.split("/")
+                                if "MiB" in used and "GiB" in total:
+                                    used_mb = float(used.replace("MiB", ""))
+                                    total_gb = float(total.replace("GiB", ""))
+                                    total_mb = total_gb * 1024
+                                    mem_pct = (used_mb / total_mb) * 100
+                                    mem_peaks[service] = max(mem_peaks.get(service, 0), mem_pct)
+                            except:
+                                pass
+
+            # DB writes/sec
+            db_writes_per_sec = 0
+            if mongo_data:
+                if mongo_data:
+                    times = sorted([float(d["ts_written"]) / 1000 for d in mongo_data])
+                    if times:
+                        duration = times[-1] - times[0]
+                        if duration > 0:
+                            db_writes_per_sec = len(mongo_data) / duration
+
+            # Metrics
+            metrics = {
+                "total_publishes": total_publishes,
+                "successful_publishes": successful_publishes,
+                "success_rate": success_rate,
+                "connection_failures": total_publishes - successful_publishes,
+                "cpu_peaks": cpu_peaks,
+                "mem_peaks": mem_peaks,
+                "db_writes_per_sec": db_writes_per_sec
+            }
+
             if latencies:
-                print(f"Mean latency: {mean(latencies):.3f}s")
-                print(f"Median latency: {median(latencies):.3f}s")
-                print(f"95th percentile: {quantiles(latencies, n=20)[18]:.3f}s")
-                print(f"99th percentile: {quantiles(latencies, n=100)[98]:.3f}s")
-    
+                metrics.update({
+                    "mean_latency": mean(latencies),
+                    "median_latency": median(latencies),
+                    "p95_latency": quantiles(latencies, n=20)[18] if len(latencies) >= 20 else max(latencies),
+                    "p99_latency": quantiles(latencies, n=100)[98] if len(latencies) >= 100 else max(latencies)
+                })
+
+            if persistence_latencies:
+                metrics.update({
+                    "mean_persistence_latency": mean(persistence_latencies),
+                    "median_persistence_latency": median(persistence_latencies),
+                    "p95_persistence_latency": quantiles(persistence_latencies, n=20)[18] if len(persistence_latencies) >= 20 else max(persistence_latencies),
+                    "p99_persistence_latency": quantiles(persistence_latencies, n=100)[98] if len(persistence_latencies) >= 100 else max(persistence_latencies)
+                })
+
+            # Generate charts
+            if latencies:
+                plt.figure(figsize=(16, 12))
+
+                plt.subplot(3, 3, 1)
+                plt.hist(latencies, bins=50, alpha=0.7, edgecolor='black')
+                plt.xlabel('Publish Latency (seconds)')
+                plt.ylabel('Frequency')
+                plt.title('Publish Latency Distribution')
+
+                plt.subplot(3, 3, 2)
+                plt.boxplot(latencies)
+                plt.ylabel('Latency (seconds)')
+                plt.title('Latency Box Plot')
+
+                plt.subplot(3, 3, 3)
+                plt.scatter(range(len(latencies)), sorted(latencies))
+                plt.xlabel('Sample')
+                plt.ylabel('Latency (seconds)')
+                plt.title('Latency CDF')
+
+                plt.subplot(3, 3, 4)
+                plt.bar(['Success', 'Failure'], [success_rate, 1-success_rate])
+                plt.ylabel('Rate')
+                plt.title(f'Publish Success Rate: {success_rate:.2%}')
+
+                if persistence_latencies:
+                    plt.subplot(3, 3, 5)
+                    plt.hist(persistence_latencies, bins=50, alpha=0.7, edgecolor='black', color='orange')
+                    plt.xlabel('Persistence Latency (seconds)')
+                    plt.ylabel('Frequency')
+                    plt.title('Persistence Latency Distribution')
+
+                    plt.subplot(3, 3, 6)
+                    plt.boxplot(persistence_latencies)
+                    plt.ylabel('Latency (seconds)')
+                    plt.title('Persistence Latency Box Plot')
+
+                if cpu_peaks:
+                    plt.subplot(3, 3, 7)
+                    services = list(cpu_peaks.keys())
+                    cpus = [cpu_peaks[s] for s in services]
+                    plt.bar(services, cpus)
+                    plt.ylabel('CPU %')
+                    plt.title('Peak CPU Usage')
+                    plt.xticks(rotation=45)
+
+                if mem_peaks:
+                    plt.subplot(3, 3, 8)
+                    services = list(mem_peaks.keys())
+                    mems = [mem_peaks[s] for s in services]
+                    plt.bar(services, mems)
+                    plt.ylabel('Memory %')
+                    plt.title('Peak Memory Usage')
+                    plt.xticks(rotation=45)
+
+                plt.subplot(3, 3, 9)
+                plt.bar(['DB Writes/sec'], [db_writes_per_sec])
+                plt.ylabel('Writes/sec')
+                plt.title(f'DB Writes/sec: {db_writes_per_sec:.2f}')
+
+                plt.tight_layout()
+                chart_file = os.path.join(artifact_dir, f"{csv_prefix}_charts_{int(time.time())}.png")
+                plt.savefig(chart_file, dpi=150, bbox_inches='tight')
+                print(f"Charts saved to {chart_file}")
+
+        elif test_type == "ramp":
+            # Load ramp results
+            ramp_file = None
+            for f in os.listdir(artifact_dir):
+                if f.startswith("ramp_results_") and f.endswith(".csv"):
+                    ramp_file = os.path.join(artifact_dir, f)
+                    break
+
+            if not ramp_file:
+                print("No ramp results CSV found")
+                return
+
+            ramp_data = []
+            with open(ramp_file, 'r') as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    ramp_data.append(row)
+
+            if not ramp_data:
+                print("No data in ramp results CSV")
+                return
+
+            # Extract data
+            n_devices_list = [int(d["n_devices"]) for d in ramp_data]
+            success_rates = [int(d["successful_publishes"]) / int(d["n_devices"]) for d in ramp_data]
+            failures = [int(d["failed_publishes"]) for d in ramp_data]
+            tls_failures = [int(d.get("tls_setup_failures", 0)) for d in ramp_data]
+            connect_errors = [int(d.get("connect_errors", 0)) for d in ramp_data]
+
+            # Metrics
+            max_successful = max(int(d["successful_publishes"]) for d in ramp_data)
+            metrics = {
+                "max_concurrent_connections": max_successful,
+                "system_limits": {k: v for k, v in ramp_data[0].items() if k.startswith("ulimit_")}
+            }
+
+            # Generate chart
+            plt.figure(figsize=(12, 8))
+
+            plt.subplot(2, 2, 1)
+            plt.plot(n_devices_list, success_rates, marker='o')
+            plt.xlabel('Number of Devices')
+            plt.ylabel('Success Rate')
+            plt.title('Connection Success Rate vs Load')
+            plt.grid(True)
+
+            plt.subplot(2, 2, 2)
+            plt.plot(n_devices_list, failures, marker='o', label='Total Failures')
+            plt.plot(n_devices_list, tls_failures, marker='s', label='TLS Setup Failures')
+            plt.plot(n_devices_list, connect_errors, marker='^', label='Connect Errors')
+            plt.xlabel('Number of Devices')
+            plt.ylabel('Number of Failures')
+            plt.title('Connection Failures vs Load')
+            plt.legend()
+            plt.grid(True)
+
+            plt.subplot(2, 2, 3)
+            plt.plot(n_devices_list, [int(d["successful_publishes"]) for d in ramp_data], marker='o')
+            plt.xlabel('Attempted Devices')
+            plt.ylabel('Successful Connections')
+            plt.title('Successful Connections vs Load')
+            plt.grid(True)
+
+            plt.subplot(2, 2, 4)
+            plt.bar(['Max Successful Connections'], [max_successful])
+            plt.ylabel('Connections')
+            plt.title(f'Maximum Concurrent Connections: {max_successful}')
+
+            plt.tight_layout()
+            chart_file = os.path.join(artifact_dir, f"ramp_charts_{int(time.time())}.png")
+            plt.savefig(chart_file, dpi=150, bbox_inches='tight')
+            print(f"Ramp charts saved to {chart_file}")
+
+        # Save metrics
+        if metrics:
+            metrics_file = os.path.join(artifact_dir, f"{test_type}_metrics_{int(time.time())}.json")
+            with open(metrics_file, 'w') as f:
+                json.dump(metrics, f, indent=2)
+            print(f"Metrics saved to {metrics_file}")
+
+            # Print summary
+            print(f"\n=== {test_type.upper()} Test Summary ===")
+            for k, v in metrics.items():
+                if isinstance(v, float):
+                    print(f"{k}: {v:.3f}")
+                else:
+                    print(f"{k}: {v}")
+
     except Exception as e:
-        print(f"Error generating charts: {e}")
+        print(f"Error generating artifacts: {e}")
 
 def update_acl_file(max_devices):
     """Update the ACL file to allow all test devices."""
@@ -747,10 +1031,10 @@ def main():
     parser.add_argument("--mongo-pass", default=os.environ.get("MONGO_PASSWORD", "password"))
     parser.add_argument("--out-prefix", default="iot_test")
     parser.add_argument("--no-charts", action="store_true", help="Skip chart generation")
-    parser.add_argument("--no-tracelets", action="store_true", help="Run system without tracelet containers")
+    parser.add_argument("--no-tracelets", "--no-tracelet", action="store_true", help="Run system without tracelet containers")
     
     args = parser.parse_args()
-    
+
     # Determine max devices needed based on test type
     max_devices = 15  # default
     if args.test in ["ramp", "all"]:
@@ -758,12 +1042,13 @@ def main():
     elif args.test == "sustained_burst":
         max_devices = 500  # for burst test
 
+    run_ts = int(time.time())
+
     # Setup system
     if os.path.exists(args.runsh):
         if args.no_tracelets:
-            print(f"[setup] Generating certificates for {max_devices} devices...")
+            print(f"[setup] Updating ACL for {max_devices} devices...")
             update_acl_file(max_devices)
-            run_cmd(f"bash {args.runsh} {max_devices}")  # Generate certs for max devices
 
             print("[setup] Stopping existing tracelet containers...")
             stop_tracelet_containers()
@@ -780,26 +1065,34 @@ def main():
             run_cmd(f"bash {args.runsh} {max_devices}")  # Generate certs for max devices
     else:
         print("[setup] run.sh not found, assuming system is already running")
-    
+
     # Wait for system to be ready
     ok = wait_for_aggregator_health(timeout=120)
     if not ok:
         print("[warn] Aggregator not healthy, continuing anyway")
-    
+
     # Run tests
     if args.test in ["baseline", "all"]:
-        run_baseline_test(args)
+        artifact_dir = f"artifact/baseline/{run_ts}"
+        os.makedirs(artifact_dir, exist_ok=True)
+        run_baseline_test(args, artifact_dir)
         if not args.no_charts:
-            generate_charts("baseline")
-    
+            generate_artifacts("baseline", artifact_dir, "baseline")
+
     if args.test in ["ramp", "all"]:
-        run_connection_ramp_test(args)
-    
-    if args.test in ["sustained_burst", "all"]:
-        run_sustained_burst_test(args)
+        artifact_dir = f"artifact/ramp/{run_ts}"
+        os.makedirs(artifact_dir, exist_ok=True)
+        run_connection_ramp_test(args, artifact_dir, run_ts)
         if not args.no_charts:
-            generate_charts("sustained")
-    
+            generate_artifacts("ramp", artifact_dir, "ramp")
+
+    if args.test in ["sustained_burst", "all"]:
+        artifact_dir = f"artifact/sustained_burst/{run_ts}"
+        os.makedirs(artifact_dir, exist_ok=True)
+        run_sustained_burst_test(args, artifact_dir, run_ts)
+        if not args.no_charts:
+            generate_artifacts("sustained", artifact_dir, "sustained_burst")
+
     print("All tests completed!")
 
 if __name__ == "__main__":
