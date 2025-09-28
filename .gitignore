@@ -1,6 +1,7 @@
 secrets/
 certs/
 aggregator/node_modules/
+artifact/
 
 # Python
 *.pyc

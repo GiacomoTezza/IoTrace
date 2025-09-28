@@ -663,6 +663,196 @@ def run_sustained_burst_test(args, artifact_dir, run_ts):
 
     print("Sustained + burst test completed")
 
+def security_publisher_worker(device_id, cert_parent_dir, mqtt_host, mqtt_port, payload_type,
+                             results_q, watch_q):
+    """Security test publisher that sends different payload types."""
+    client = mqtt.Client(client_id=device_id, clean_session=True)
+
+    # Setup TLS
+    cert_info = find_client_cert_for_device(cert_parent_dir, device_id)
+    if not cert_info:
+        print(f"[{device_id}] No certificates found")
+        return
+
+    certfile, keyfile, ca = cert_info
+    try:
+        client.tls_set(ca_certs=ca, certfile=certfile, keyfile=keyfile)
+        client.tls_insecure_set(False)
+    except Exception as e:
+        print(f"[{device_id}] TLS setup failed: {e}")
+        return
+
+    def on_connect(cli, userdata, flags, rc):
+        if rc != 0:
+            print(f"[{device_id}] Connect failed with rc={rc}")
+
+    def on_publish(cli, userdata, mid):
+        results_q.put({
+            "device": device_id,
+            "payload_type": payload_type,
+            "published": True
+        })
+
+    client.on_connect = on_connect
+    client.on_publish = on_publish
+
+    try:
+        client.connect(mqtt_host, mqtt_port)
+        client.loop_start()
+    except Exception as e:
+        print(f"[{device_id}] Connect error: {e}")
+        return
+
+    # Generate payload based on type
+    sbom = load_sample_sbom()
+    sbom["payload_type"] = payload_type  # Add for persistence tracking
+
+    if payload_type == "valid":
+        # Valid signed SBOM
+        signed_payload = sign_sbom(sbom, certfile, keyfile)
+    elif payload_type == "invalid_sig":
+        # Valid structure but invalid signature
+        signed_payload = sign_sbom(sbom, certfile, keyfile)
+        signed_payload["signature"] = base64.b64encode(b"invalid_signature").decode('ascii')
+    elif payload_type == "unsigned":
+        # SBOM without signature fields
+        signed_payload = {
+            "sbom": sbom,
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "nonce": str(uuid.uuid4()),
+            "sbom_sha256": hashlib.sha256(canonicalize_json(sbom)).hexdigest()
+        }
+    elif payload_type == "malformed":
+        # Malformed JSON
+        signed_payload = {"invalid": "json", "missing": "fields"}
+    else:
+        signed_payload = {}
+
+    # Add payload type for identification in persistence check
+    signed_payload["payload_type"] = payload_type
+
+    topic = f"{MQTT_TOPIC_BASE}{device_id}"
+    payload_json = json.dumps(signed_payload)
+
+    info = client.publish(topic, payload_json, qos=1)
+    watch_q.put(payload_type)
+
+    time.sleep(2)  # Wait for processing
+
+    client.loop_stop()
+    client.disconnect()
+
+def run_security_test(args):
+    """Run security evaluation tests."""
+    print("=== Running Security Evaluation Test ===")
+
+    # Test payloads: valid, invalid_sig, unsigned, malformed
+    payload_types = ["valid", "invalid_sig", "unsigned", "malformed"]
+    results = {pt: {"sent": 0, "persisted": 0} for pt in payload_types}
+
+    publish_q = Queue()
+    watch_q = Queue()
+
+    # Send test payloads from device-1
+    device_id = "sbom-tracelet-1"
+    start_time = time.time()
+    threads = []
+
+    for pt in payload_types:
+        t = threading.Thread(
+            target=security_publisher_worker,
+            args=(device_id, args.cert_parent, MQTT_BROKER_HOST, MQTT_BROKER_PORT,
+                  pt, publish_q, watch_q)
+        )
+        t.start()
+        threads.append(t)
+        results[pt]["sent"] += 1
+        time.sleep(1)  # Stagger
+
+    for t in threads:
+        t.join()
+
+    # Wait for persistence
+    time.sleep(10)
+    # Check persistence
+    try:
+        # Use aggregator certificates for x.509 authentication
+        client = MongoClient(
+            "mongodb://localhost:27017/iotrace?authMechanism=MONGODB-X509&authSource=$external",
+            tls=True,
+            tlsCertificateKeyFile="./certs/aggregator/aggregator-mongo-client.pem",
+            tlsCAFile="./certs/aggregator/ca.crt"
+        )
+
+        db = client[MONGO_DB]
+
+        # Debug: list all collections
+        print(f"Available collections: {db.list_collection_names()}")
+
+        # Debug: print all recent docs for the device
+        all_docs = list(db.sbommessages.find({"deviceId": device_id, "receivedAt": {"$gte": datetime.fromtimestamp(start_time)}}))
+        print(f"All docs for device {device_id} since {start_time}: {all_docs}")
+
+        # Check persistence per payload type - method 1: exact match on sbom.payload_type
+        print("Method 1: Exact match on sbom.payload_type")
+        for pt in payload_types:
+            doc = db.sbommessages.find_one({"deviceId": device_id, "sbom.payload_type": pt})
+            print(f"Query for sbom.payload_type '{pt}': {doc is not None}")
+            if doc:
+                results[pt]["persisted"] = 1
+
+        # Method 2: check all docs and see which payload_types are present
+        print("Method 2: Check all docs for payload_types")
+        all_docs = list(db.sbommessages.find({"deviceId": device_id}))
+        found_types = set()
+        for doc in all_docs:
+            pt = doc.get("sbom", {}).get("payload_type")
+            if pt:
+                found_types.add(pt)
+        print(f"Found payload_types in docs: {found_types}")
+        for pt in payload_types:
+            if pt in found_types:
+                results[pt]["persisted"] = 1
+
+        # Method 3: count docs with each payload_type
+        print("Method 3: Count docs per payload_type")
+        for pt in payload_types:
+            count = db.sbommessages.count_documents({"deviceId": device_id, "sbom.payload_type": pt})
+            print(f"Count for '{pt}': {count}")
+            if count > 0:
+                results[pt]["persisted"] = 1
+
+        client.close()
+    except Exception as e:
+        print(f"Error checking MongoDB persistence: {e}")
+        # If can't connect, assume none persisted
+        pass
+
+    # Output results
+    print("\nSecurity Test Results:")
+    for pt, counts in results.items():
+        acceptance_rate = counts["persisted"] / counts["sent"] if counts["sent"] > 0 else 0
+        print(f"{pt}: sent={counts['sent']}, persisted={counts['persisted']}, acceptance_rate={acceptance_rate:.2f}")
+
+    # Save to CSV
+    run_ts = int(time.time())
+    artifact_dir = f"artifact/security/{run_ts}"
+    os.makedirs(artifact_dir, exist_ok=True)
+
+    with open(os.path.join(artifact_dir, f"security_results_{run_ts}.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=["payload_type", "sent", "persisted", "acceptance_rate"])
+        writer.writeheader()
+        for pt, counts in results.items():
+            acceptance_rate = counts["persisted"] / counts["sent"] if counts["sent"] > 0 else 0
+            writer.writerow({
+                "payload_type": pt,
+                "sent": counts["sent"],
+                "persisted": counts["persisted"],
+                "acceptance_rate": acceptance_rate
+            })
+
+    print("Security test completed")
+
 def generate_artifacts(csv_prefix, artifact_dir, test_type):
     """Generate charts and metrics from test results."""
     try:
@@ -1024,8 +1214,8 @@ def create_docker_compose_without_tracelets():
 
 def main():
     parser = argparse.ArgumentParser(description="IoTrace Scalability Test Runner")
-    parser.add_argument("--test", choices=["baseline", "ramp", "sustained_burst", "all"], 
-                       default="baseline", help="Test type to run")
+    parser.add_argument("--test", choices=["baseline", "ramp", "sustained_burst", "security", "all"],
+                        default="baseline", help="Test type to run")
     parser.add_argument("--cert-parent", default=DEFAULT_CERT_PARENT)
     parser.add_argument("--runsh", default=DEFAULT_RUN_SH)
     parser.add_argument("--mongo-pass", default=os.environ.get("MONGO_PASSWORD", "password"))
@@ -1041,6 +1231,8 @@ def main():
         max_devices = 1000  # for ramp test
     elif args.test == "sustained_burst":
         max_devices = 500  # for burst test
+    elif args.test == "security":
+        max_devices = 1  # for security test
 
     run_ts = int(time.time())
 
@@ -1052,6 +1244,9 @@ def main():
 
             print("[setup] Stopping existing tracelet containers...")
             stop_tracelet_containers()
+
+            print("[setup] Generate certificates for test devices...")
+            run_cmd(f"bash ./gen_certs.sh {max_devices}")
 
             print("[setup] Creating test compose file without tracelets...")
             test_compose = create_docker_compose_without_tracelets()
@@ -1092,6 +1287,9 @@ def main():
         run_sustained_burst_test(args, artifact_dir, run_ts)
         if not args.no_charts:
             generate_artifacts("sustained", artifact_dir, "sustained_burst")
+
+    if args.test in ["security", "all"]:
+        run_security_test(args)
 
     print("All tests completed!")
 
